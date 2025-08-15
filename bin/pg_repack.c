@@ -248,6 +248,8 @@ static SimpleStringList	parent_table_list = {NULL, NULL};
 static SimpleStringList	table_list = {NULL, NULL};
 static SimpleStringList	schema_list = {NULL, NULL};
 static char				*orderby = NULL;
+static char				*join_table = NULL;
+static char				*join_column = NULL;
 static char				*tablespace = NULL;
 static bool				moveidx = false;
 static SimpleStringList	r_index = {NULL, NULL};
@@ -283,6 +285,8 @@ static pgut_option options[] =
 	{ 'b', 'n', "no-order", &noorder },
 	{ 'b', 'N', "dry-run", &dryrun },
 	{ 's', 'o', "order-by", &orderby },
+	{ 's', 5, "join-table", &join_table },
+	{ 's', 6, "join-column", &join_column },
 	{ 's', 's', "tablespace", &tablespace },
 	{ 'b', 'S', "moveidx", &moveidx },
 	{ 'l', 'i', "index", &r_index },
@@ -383,6 +387,27 @@ main(int argc, char *argv[])
 			ereport(ERROR,
 				(errcode(EINVAL),
 				 errmsg("cannot specify --parent-table (-I) and --exclude-extension (-C)")));
+
+		/* Validate join options */
+		if (join_table || join_column)
+		{
+			if (!join_table || !join_column)
+				ereport(ERROR,
+					(errcode(EINVAL),
+					 errmsg("--join-table and --join-columns must be specified together")));
+			if (orderby)
+				ereport(ERROR,
+					(errcode(EINVAL),
+					 errmsg("cannot specify both --order-by and --join-table")));
+			if (noorder)
+				ereport(ERROR,
+					(errcode(EINVAL),
+					 errmsg("cannot specify both --no-order and --join-table")));
+			if (only_indexes)
+				ereport(ERROR,
+					(errcode(EINVAL),
+					 errmsg("--join-table has no effect while repacking indexes")));
+		}
 
 		if (noorder)
 			orderby = "";
@@ -946,30 +971,40 @@ repack_one_database(const char *orderby, char *errbuf, size_t errsize)
 
 		/* Craft Copy SQL */
 		initStringInfo(&copy_sql);
-		appendStringInfoString(&copy_sql, table.copy_data);
-		if (!orderby)
 
+		bool clusterJoin = (join_table != NULL) && (join_column != NULL) && table_has_fk_to_join_table(table->target_oid, join_table);
+		if (clusterJoin)
 		{
-			if (ckey != NULL)
-			{
-				/* CLUSTER mode */
-				appendStringInfoString(&copy_sql, " ORDER BY ");
-				appendStringInfoString(&copy_sql, ckey);
-			}
-
-			/* else, VACUUM FULL mode (non-clustered tables) */
-		}
-		else if (!orderby[0])
-		{
-			/* VACUUM FULL mode (for clustered tables too), do nothing */
+			free((void *)table->copy_data)
+			/* Use join based clustering */
+			table->copy_data = build_join_copy_data_sql(
+				table->target_oid,
+				table->target_name,
+				join_table,
+				join_column
+			)
+			appendStringInfoString(&copy_sql, table->copy_data);
 		}
 		else
 		{
-			/* User specified ORDER BY */
-			appendStringInfoString(&copy_sql, " ORDER BY ");
-			appendStringInfoString(&copy_sql, orderby);
+			appendStringInfoString(&copy_sql, table->copy_data);
+
+			if (orderby && orderby[0])
+			{
+				// User specified ORDER BY
+				appendStringInfoString(&copy_sql, " ORDER BY ");
+				appendStringInfoString(&copy_sql, orderby);
+			}
+			else if (!orderby && ckey != NULL)
+			{
+				// CLUSTER mode
+				appendStringInfoString(&copy_sql, " ORDER BY ");
+				appendStringInfoString(&copy_sql, ckey);
+			}
+			// else: VACUUM FULL mode, do nothing
+
+			table.copy_data = copy_sql.data;
 		}
-		table.copy_data = copy_sql.data;
 
 		repack_one_table(&table, orderby);
 	}
@@ -2298,6 +2333,90 @@ done:
 	termStringInfo(&sql);
 
 	return ret;
+}
+
+/*
+ * Build a custom copy_data SQL string for join-based clustering.
+ * Returns a malloc'd string that must be freed by the caller.
+ */
+char *build_join_copy_data_sql(
+  Oid table_oid,
+  const char *table_name,
+  const char *join_table,
+  const char *join_column
+)
+{
+  PGresult *res;
+  char sql[1024];
+  char fk_col[128] = "";
+  char pk_col[128] = "";
+  char custom_sql[2048];
+
+  // Query system catalogs to get fk_col and pk_col
+  snprintf(sql, sizeof(sql),
+    "SELECT a_child.attname, a_parent.attname "
+    "FROM pg_constraint c "
+    "JOIN pg_class child ON c.conrelid = child.oid "
+    "JOIN pg_class parent ON c.confrelid = parent.oid "
+    "JOIN pg_attribute a_child ON a_child.attrelid = child.oid AND a_child.attnum = ANY(c.conkey) "
+    "JOIN pg_attribute a_parent ON a_parent.attrelid = parent.oid AND a_parent.attnum = ANY(c.confkey) "
+    "WHERE c.contype = 'f' AND child.oid = %u AND parent.relname = '%s' LIMIT 1",
+    table_oid, join_table);
+
+  res = execute(sql, 0, NULL, DEBUG2);
+  if (PQntuples(res) > 0) {
+    strncpy(fk_col, PQgetvalue(res, 0, 0), sizeof(fk_col)-1);
+    fk_col[sizeof(fk_col)-1] = '\0';
+    strncpy(pk_col, PQgetvalue(res, 0, 1), sizeof(pk_col)-1);
+    pk_col[sizeof(pk_col)-1] = '\0';
+  }
+  CLEARPGRES(res);
+
+  if (fk_col[0] == '\0' || pk_col[0] == '\0') {
+    // Could not find columns, return NULL
+    return NULL;
+  }
+
+  // Build the custom SQL string
+  snprintf(custom_sql, sizeof(custom_sql),
+    "INSERT INTO repack.table_%u SELECT t.* FROM ONLY %s t JOIN %s j ON t.%s = j.%s ORDER BY j.%s",
+    table_oid, table_name, join_table, fk_col, pk_col, join_column);
+
+  return strdup(custom_sql);
+}
+
+/*
+ * Check if passed table is a child of join table
+ */
+bool
+table_has_valid_fk_to_join_table(Oid table_oid, const char *join_table_name)
+{
+  PGresult *res;
+  bool has_fk = false;
+  char sql[1024];
+
+  // SQL to check for a validated, non-deferrable, non-nullable foreign key from table_oid to join_table_name
+  snprintf(sql, sizeof(sql),
+    "SELECT 1 "
+    "FROM pg_constraint c "
+    "JOIN pg_class r ON c.confrelid = r.oid "
+    "JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) "
+    "WHERE c.conrelid = %u "
+    "AND r.relname = '%s' "
+    "AND c.contype = 'f' "
+    "AND c.convalidated "
+    "AND NOT c.condeferrable "
+    "AND a.attnotnull "
+    "LIMIT 1",
+    table_oid, join_table_name);
+
+  res = execute(sql, 0, NULL, DEBUG2);
+
+  if (PQntuples(res) > 0)
+    has_fk = true;
+
+  CLEARPGRES(res);
+  return has_fk;
 }
 
 /*
